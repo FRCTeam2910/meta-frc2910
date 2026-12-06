@@ -11,6 +11,11 @@
 #              or checking.
 # Other options are passed to initrd-flash, e.g. --erase-nvme.
 #
+# To unpack the package without flashing, e.g. to read the root filesystem
+# image (demo-image-base.xfs), run:
+#   bash ./@RUNNAME@ --extract DIR [--nocheck]
+# DIR must not exist yet.  This doesn't need root or a Jetson.
+#
 # The flash package is appended to this script.  It is unpacked into a
 # directory next to this file, checked, flashed and deleted again; the logs
 # are kept in a flash-logs-* directory next to this file.
@@ -59,22 +64,41 @@ check_tools() {
 
 # The package holds the root filesystem as a sparse file, so the directory it
 # is unpacked into has to support them.  exFAT and NTFS (e.g. a USB stick)
-# don't, and tmpfs would hold it all in memory.
+# don't, and tmpfs would hold it all in memory.  --extract only warns: it is
+# for build machines, whose network filesystems may not keep holes but have
+# the space to write them out.
 check_space() {
-    local fstype avail
-    fstype=$(stat -f -c %T "$here")
+    local dir fstype avail
+    dir=$(dirname "$work")
+    fstype=$(stat -f -c %T "$work")
     case "$fstype" in
         tmpfs|ramfs)
-            die "$here is in memory ($fstype).  Move $(basename "$self") to your home directory and run it from there." ;;
+            die "$dir is in memory ($fstype).  $move_hint" ;;
     esac
     truncate -s 64M "$work/.sparse-test"
     if [ "$(stat -c %b "$work/.sparse-test")" -gt 1024 ]; then
-        die "$here is on a filesystem without sparse files ($fstype).  Move $(basename "$self") to your home directory and run it from there."
+        rm "$work/.sparse-test"
+        if [ -z "$extract" ]; then
+            die "$dir is on a filesystem without sparse files ($fstype).  $move_hint"
+        fi
+        echo "WARNING: $dir doesn't keep sparse files' holes ($fstype), so the root filesystem image takes its full size." >&2
+        return 0
     fi
     rm "$work/.sparse-test"
-    avail=$(df -B1 --output=avail "$here" | tail -n 1)
+    avail=$(df -B1 --output=avail "$work" | tail -n 1)
     if [ "$avail" -lt $((DATA_SIZE + (1 << 30))) ]; then
-        die "Not enough space in $here: unpacking needs $(((DATA_SIZE >> 30) + 1)) GiB and $((avail >> 30)) GiB is free."
+        die "Not enough space in $dir: unpacking needs $(((DATA_SIZE >> 30) + 1)) GiB and $((avail >> 30)) GiB is free."
+    fi
+}
+
+# The package starts straight after this script's last line, so if the file
+# is short, that line isn't where the package should start.
+check_complete() {
+    local size
+    size=$(stat -c %s "$self")
+    if [ "$size" -le "$PAYLOAD_SIZE" ] ||
+       [ "$(head -c $((size - PAYLOAD_SIZE)) "$self" | tail -n 1)" != 'exit $?' ]; then
+        die "$(basename "$self") is incomplete ($size bytes).  Download it again."
     fi
 }
 
@@ -118,24 +142,69 @@ check() {
 @SHA256SUMS@
 EOF
     if ! (cd "$work" && sha256sum --quiet -c .SHA256SUMS); then
-        die "The unpacked files don't match.  Check the disk in $here."
+        die "The unpacked files don't match.  Check the disk in $(dirname "$work")."
     fi
     echo "checked $CONTENT_ID" > "$work/.flash-run"
+}
+
+# Unpacks the package into $extract and, unless --nocheck, checks it, without
+# flashing.  $extract is deleted again if that fails.
+extract_package() {
+    local missing=() tool
+    for tool in zstd tar sha256sum; do
+        command -v "$tool" >/dev/null || missing+=("$tool")
+    done
+    if [ ${#missing[@]} -gt 0 ]; then
+        die "Missing tools: ${missing[*]}"
+    fi
+    check_complete
+    if [ -e "$extract" ]; then
+        die "$extract already exists.  Extract into a new directory."
+    fi
+
+    set -x
+    work=$extract
+    mkdir -p "$work"
+    trap 'rm -rf "$work"' EXIT
+    check_space
+    unpack
+    [ -n "$nocheck" ] || check
+    rm "$work/.flash-run"
+    trap - EXIT
+    { set +x; } 2>/dev/null
+    echo "Extracted @IMAGE@ into $work"
 }
 
 main() {
     self=$(readlink -f "$0")
     here=$(dirname "$self")
 
-    local nocheck="" flash_args=() arg
+    local nocheck="" flash_args=()
     keep=""
-    for arg in "$@"; do
-        case "$arg" in
+    extract=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
             --nocheck|--no-check) nocheck=1 ;;
             --keep) keep=1 ;;
-            *) flash_args+=("$arg") ;;
+            --extract)
+                [ $# -ge 2 ] || die "--extract needs a directory to unpack into."
+                extract=$2
+                shift ;;
+            --extract=*) extract=${1#--extract=} ;;
+            *) flash_args+=("$1") ;;
         esac
+        shift
     done
+
+    if [ -n "$extract" ]; then
+        if [ -n "$keep" ] || [ ${#flash_args[@]} -gt 0 ]; then
+            die "--extract only takes --nocheck."
+        fi
+        move_hint="Extract somewhere else, e.g. under your home directory."
+        extract_package
+        return 0
+    fi
+    move_hint="Move $(basename "$self") to your home directory and run it from there."
 
     if [ "$(id -u)" -ne 0 ]; then
         die "Flashing needs root.  Run it with:
@@ -149,15 +218,7 @@ main() {
     set -x
 
     check_tools
-
-    # The package starts straight after this script's last line, so if the
-    # file is short, that line isn't where the package should start.
-    local size
-    size=$(stat -c %s "$self")
-    if [ "$size" -le "$PAYLOAD_SIZE" ] ||
-       [ "$(head -c $((size - PAYLOAD_SIZE)) "$self" | tail -n 1)" != 'exit $?' ]; then
-        die "$(basename "$self") is incomplete ($size bytes).  Download it again."
-    fi
+    check_complete
 
     # A package kept by --keep is in <this file without .run>.unpacked, and
     # is only kept from then on: a later run without --keep doesn't delete it.
