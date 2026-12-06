@@ -32,6 +32,7 @@ SRC_URI:append:tegra = " \
     file://0022-sctp-Restart-RTT-measurement-when-the-timed-chunk-is.patch \
     file://0023-sched-rt-Push-the-running-task-away-from-a-pinned-ta.patch \
     file://0024-PCI-dwc-Let-the-device-tree-pick-the-CPU-for-a-contr.patch \
+    file://0025-media-uvcvideo-Copy-URB-data-on-the-stream-s-own-thr.patch \
 "
 
 # Fragments in SRC_URI are merged before KERNEL_FEATURES, and the features
